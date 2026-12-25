@@ -1,28 +1,16 @@
 // Import this first from sentry instrument!
-import '@utils/instrumentSentry';
-
 // Now import other modules
-import { ProviderFiles } from '@api/provider/sessions';
-import { PrismaRepository } from '@api/repository/repository.service';
 import { HttpStatus, router } from '@api/routes/index.router';
 import { buildLicenseRouter } from '@api/routes/license.router';
-import { eventManager, waMonitor } from '@api/server.module';
-import {
-  Auth,
-  configService,
-  Cors,
-  HttpServer,
-  ProviderSession,
-  Sentry as SentryConfig,
-  Webhook,
-} from '@config/env.config';
+import { eventManager, prismaRepository, providerFiles, waMonitor } from '@api/server.module';
+import { Auth, configService, Cors, HttpServer, Sentry as SentryConfig, Webhook } from '@config/env.config';
 import { onUnexpectedError } from '@config/error.config';
 import { Logger } from '@config/logger.config';
 import { ROOT_DIR } from '@config/path.config';
 import { gateMiddleware, initializeRuntime, shutdown, startHeartbeat } from '@licensing/runtime';
 import { setDB } from '@licensing/store';
-import * as Sentry from '@sentry/node';
 import { isCorsOriginAllowed } from '@utils/corsOrigin';
+import { setupSentryExpressErrorHandler } from '@utils/instrumentSentry';
 import { ServerUP } from '@utils/server-up';
 import axios from 'axios';
 import compression from 'compression';
@@ -37,16 +25,24 @@ async function initWA() {
 async function bootstrap() {
   const logger = new Logger('SERVER');
   const app = express();
+  const httpServer = configService.get<HttpServer>('SERVER');
 
-  let providerFiles: ProviderFiles = null;
-  if (configService.get<ProviderSession>('PROVIDER').ENABLED) {
-    providerFiles = new ProviderFiles(configService);
+  if (providerFiles) {
     await providerFiles.onModuleInit();
     logger.info('Provider:Files - ON');
   }
 
-  const prismaRepository = new PrismaRepository(configService);
+  // Reuse the single PrismaRepository pool exported by server.module
   await prismaRepository.onModuleInit();
+
+  // Lightweight liveness probe — registered BEFORE licensing gate and telemetry so PaaS
+  // healthchecks (Northflank, Render, Fly.io, Railway, K8s) never trigger external calls or 503 loops.
+  app.get('/health', (_req: Request, res: Response) => {
+    res.status(HttpStatus.OK).json({
+      status: 'ok',
+      uptime: Math.floor(process.uptime()),
+    });
+  });
 
   // Licensing — must be initialized after Prisma is connected and BEFORE any
   // business router is registered. The gate middleware sits in front of routes
@@ -71,16 +67,17 @@ async function bootstrap() {
       methods: [...configService.get<Cors>('CORS').METHODS],
       credentials: configService.get<Cors>('CORS').CREDENTIALS,
     }),
-    urlencoded({ extended: true, limit: '136mb' }),
+    urlencoded({ extended: true, limit: httpServer.BODY_LIMIT }),
     json({
-      limit: '136mb',
+      limit: httpServer.BODY_LIMIT,
       verify: (req: any, _res, buf) => {
-        // Captura o RAW body para validação de HMAC (webhook EvoHub X-Hub-Signature-256).
-        // express.json() re-serializa o body; o HMAC do hub assina os bytes crus.
-        req.rawBody = buf;
+        // Capture raw body ONLY for EvoHub HMAC signature verification to avoid doubling RAM on all JSON requests.
+        if (req.url && req.url.startsWith('/evohub')) {
+          req.rawBody = buf;
+        }
       },
     }),
-    compression(),
+    compression({ threshold: 1024, level: 4 }),
   );
 
   app.set('view engine', 'hbs');
@@ -94,6 +91,13 @@ async function bootstrap() {
   app.use(gateMiddleware(licensingRC));
 
   app.use('/', router);
+
+  const sentryConfig = configService.get<SentryConfig>('SENTRY');
+  if (sentryConfig.DSN) {
+    logger.info('Sentry - ON');
+    // Registered after all routes and BEFORE custom error-handling middlewares
+    setupSentryExpressErrorHandler(app);
+  }
 
   app.use(
     (err: Error, req: Request, res: Response, next: NextFunction) => {
@@ -125,9 +129,9 @@ async function bootstrap() {
           logger.error(errorData);
 
           const baseURL = webhook.EVENTS.ERRORS_WEBHOOK;
-          const httpService = axios.create({ baseURL });
+          const httpService = axios.create({ baseURL, timeout: 5000 });
 
-          httpService.post('', errorData);
+          httpService.post('', errorData).catch(() => {});
         }
 
         return res.status(err['status'] || 500).json({
@@ -156,12 +160,10 @@ async function bootstrap() {
     },
   );
 
-  const httpServer = configService.get<HttpServer>('SERVER');
-
   ServerUP.app = app;
   let server = ServerUP[httpServer.TYPE];
 
-  if (server === null) {
+  if (!server) {
     logger.warn('SSL cert load failed — falling back to HTTP.');
     logger.info("Ensure 'SSL_CONF_PRIVKEY' and 'SSL_CONF_FULLCHAIN' env vars point to valid certificate files.");
 
@@ -176,30 +178,48 @@ async function bootstrap() {
 
   eventManager.init(server);
 
-  const sentryConfig = configService.get<SentryConfig>('SENTRY');
-  if (sentryConfig.DSN) {
-    logger.info('Sentry - ON');
-
-    // Add this after all routes,
-    // but before any and other error-handling middlewares are defined
-    Sentry.setupExpressErrorHandler(app);
-  }
-
-  server.listen(httpServer.PORT, () => logger.log(httpServer.TYPE.toUpperCase() + ' - ON: ' + httpServer.PORT));
+  server.listen(httpServer.PORT, httpServer.HOST, () =>
+    logger.log(`${httpServer.TYPE.toUpperCase()} - ON: ${httpServer.HOST}:${httpServer.PORT}`),
+  );
 
   // Start licensing heartbeat (30 min) — fire-and-forget.
   startHeartbeat(licensingRC, startedAt);
 
-  // Notify the licensing server about graceful shutdown.
-  const onSignal = async () => {
+  // Full graceful shutdown for Docker / PaaS (Northflank, Render, Fly.io, Railway, K8s) & local environments.
+  let isShuttingDown = false;
+  const onSignal = async (signal: string) => {
+    if (isShuttingDown) {
+      return;
+    }
+    isShuttingDown = true;
+    logger.info(`Received ${signal} — starting graceful shutdown...`);
+
+    const forceExitTimer = setTimeout(() => {
+      logger.warn('Graceful shutdown timed out after 15s — forcing exit');
+      process.exit(1);
+    }, 15000);
+    forceExitTimer.unref();
+
     try {
-      await shutdown(licensingRC);
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+
+      const instances = Object.values(waMonitor.waInstances || {});
+      await Promise.allSettled(
+        instances.map((inst: any) => (typeof inst?.destroy === 'function' ? inst.destroy() : Promise.resolve())),
+      );
+
+      await Promise.allSettled([prismaRepository.onModuleDestroy(), shutdown(licensingRC)]);
+    } catch (error) {
+      logger.error(`Error during graceful shutdown: ${error}`);
     } finally {
+      clearTimeout(forceExitTimer);
       process.exit(0);
     }
   };
-  process.on('SIGTERM', onSignal);
-  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
+  process.on('SIGINT', () => onSignal('SIGINT'));
 
   initWA().catch((error) => {
     logger.error('Error loading instances: ' + error);

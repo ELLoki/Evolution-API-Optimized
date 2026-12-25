@@ -13,42 +13,51 @@ class Redis {
   }
 
   getConnection(): RedisClientType {
-    if (this.connected) {
+    if (this.client) {
       return this.client;
-    } else {
-      this.client = createClient({
-        url: this.conf.URI,
-      });
+    }
 
-      this.client.on('connect', () => {
-        this.logger.verbose('redis connecting');
-      });
+    this.client = createClient({
+      url: this.conf.URI,
+    });
 
-      this.client.on('ready', () => {
-        this.logger.verbose('redis ready');
-        this.connected = true;
-      });
+    this.client.on('connect', () => {
+      this.logger.verbose('redis connecting');
+    });
 
-      this.client.on('error', () => {
-        this.logger.error('redis disconnected');
-        this.connected = false;
-      });
+    this.client.on('ready', () => {
+      this.logger.verbose('redis ready');
+      this.connected = true;
+    });
 
-      this.client.on('end', () => {
-        this.logger.verbose('redis connection ended');
-        this.connected = false;
-      });
+    this.client.on('error', (err) => {
+      this.logger.error(`redis error: ${err?.message || err}`);
+      this.connected = false;
+    });
 
+    this.client.on('end', () => {
+      this.logger.verbose('redis connection ended');
+      this.connected = false;
+    });
+
+    this.client.connect().catch((e) => {
+      this.connected = false;
+      this.logger.error('redis connect exception caught: ' + e);
+    });
+
+    return this.client;
+  }
+
+  async disconnect(): Promise<void> {
+    if (this.client) {
       try {
-        this.client.connect();
-        this.connected = true;
-      } catch (e) {
+        await this.client.quit();
+      } catch {
+        this.client.disconnect().catch(() => {});
+      } finally {
+        this.client = null;
         this.connected = false;
-        this.logger.error('redis connect exception caught: ' + e);
-        return null;
       }
-
-      return this.client;
     }
   }
 }

@@ -1,13 +1,30 @@
-import { KafkaController } from '@api/integrations/event/kafka/kafka.controller';
-import { NatsController } from '@api/integrations/event/nats/nats.controller';
-import { PusherController } from '@api/integrations/event/pusher/pusher.controller';
-import { RabbitmqController } from '@api/integrations/event/rabbitmq/rabbitmq.controller';
-import { SqsController } from '@api/integrations/event/sqs/sqs.controller';
+import type { KafkaController } from '@api/integrations/event/kafka/kafka.controller';
+import type { NatsController } from '@api/integrations/event/nats/nats.controller';
+import type { PusherController } from '@api/integrations/event/pusher/pusher.controller';
+import type { RabbitmqController } from '@api/integrations/event/rabbitmq/rabbitmq.controller';
+import type { SqsController } from '@api/integrations/event/sqs/sqs.controller';
 import { WebhookController } from '@api/integrations/event/webhook/webhook.controller';
-import { WebsocketController } from '@api/integrations/event/websocket/websocket.controller';
+import type { WebsocketController } from '@api/integrations/event/websocket/websocket.controller';
 import { PrismaRepository } from '@api/repository/repository.service';
 import { WAMonitoringService } from '@api/services/monitor.service';
+import { configService, Kafka, Nats, Pusher, Rabbitmq, Sqs, Websocket } from '@config/env.config';
 import { Server } from 'http';
+
+import { EventController } from './event.controller';
+
+class DisabledEventController extends EventController {
+  constructor(prismaRepository: PrismaRepository, waMonitor: WAMonitoringService, name: string) {
+    super(prismaRepository, waMonitor, false, name);
+  }
+
+  public init(): void {
+    // no-op when broker is disabled
+  }
+
+  public async emit(): Promise<void> {
+    // no-op when broker is disabled
+  }
+}
 
 export class EventManager {
   private prismaRepository: PrismaRepository;
@@ -24,13 +41,56 @@ export class EventManager {
     this.prisma = prismaRepository;
     this.monitor = waMonitor;
 
-    this.websocket = new WebsocketController(prismaRepository, waMonitor);
     this.webhook = new WebhookController(prismaRepository, waMonitor);
-    this.rabbitmq = new RabbitmqController(prismaRepository, waMonitor);
-    this.nats = new NatsController(prismaRepository, waMonitor);
-    this.sqs = new SqsController(prismaRepository, waMonitor);
-    this.pusher = new PusherController(prismaRepository, waMonitor);
-    this.kafka = new KafkaController(prismaRepository, waMonitor);
+
+    // Lazy-load optional broker controllers only when enabled to save ~80-120MB RSS at boot
+    if (configService.get<Websocket>('WEBSOCKET')?.ENABLED) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { WebsocketController: WsCtrl } = require('@api/integrations/event/websocket/websocket.controller');
+      this.websocket = new WsCtrl(prismaRepository, waMonitor);
+    } else {
+      this.websocket = new DisabledEventController(prismaRepository, waMonitor, 'websocket') as any;
+    }
+
+    if (configService.get<Rabbitmq>('RABBITMQ')?.ENABLED) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { RabbitmqController: RmqCtrl } = require('@api/integrations/event/rabbitmq/rabbitmq.controller');
+      this.rabbitmq = new RmqCtrl(prismaRepository, waMonitor);
+    } else {
+      this.rabbitmq = new DisabledEventController(prismaRepository, waMonitor, 'rabbitmq') as any;
+    }
+
+    if (configService.get<Nats>('NATS')?.ENABLED) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { NatsController: NatsCtrl } = require('@api/integrations/event/nats/nats.controller');
+      this.nats = new NatsCtrl(prismaRepository, waMonitor);
+    } else {
+      this.nats = new DisabledEventController(prismaRepository, waMonitor, 'nats') as any;
+    }
+
+    if (configService.get<Sqs>('SQS')?.ENABLED) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { SqsController: SqsCtrl } = require('@api/integrations/event/sqs/sqs.controller');
+      this.sqs = new SqsCtrl(prismaRepository, waMonitor);
+    } else {
+      this.sqs = new DisabledEventController(prismaRepository, waMonitor, 'sqs') as any;
+    }
+
+    if (configService.get<Pusher>('PUSHER')?.ENABLED) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { PusherController: PusherCtrl } = require('@api/integrations/event/pusher/pusher.controller');
+      this.pusher = new PusherCtrl(prismaRepository, waMonitor);
+    } else {
+      this.pusher = new DisabledEventController(prismaRepository, waMonitor, 'pusher') as any;
+    }
+
+    if (configService.get<Kafka>('KAFKA')?.ENABLED) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { KafkaController: KafkaCtrl } = require('@api/integrations/event/kafka/kafka.controller');
+      this.kafka = new KafkaCtrl(prismaRepository, waMonitor);
+    } else {
+      this.kafka = new DisabledEventController(prismaRepository, waMonitor, 'kafka') as any;
+    }
   }
 
   public set prisma(prisma: PrismaRepository) {
@@ -125,13 +185,15 @@ export class EventManager {
     integration?: string[];
     extra?: Record<string, any>;
   }): Promise<void> {
-    await this.websocket.emit(eventData);
-    await this.rabbitmq.emit(eventData);
-    await this.nats.emit(eventData);
-    await this.sqs.emit(eventData);
-    await this.webhook.emit(eventData);
-    await this.pusher.emit(eventData);
-    await this.kafka.emit(eventData);
+    const tasks: Promise<void>[] = [this.webhook.emit(eventData)];
+    if (this.websocket.status) tasks.push(this.websocket.emit(eventData));
+    if (this.rabbitmq.status) tasks.push(this.rabbitmq.emit(eventData));
+    if (this.nats.status) tasks.push(this.nats.emit(eventData));
+    if (this.sqs.status) tasks.push(this.sqs.emit(eventData));
+    if (this.pusher.status) tasks.push(this.pusher.emit(eventData));
+    if (this.kafka.status) tasks.push(this.kafka.emit(eventData));
+
+    await Promise.allSettled(tasks);
   }
 
   public async setInstance(instanceName: string, data: any): Promise<any> {

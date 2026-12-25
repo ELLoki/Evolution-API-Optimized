@@ -78,16 +78,17 @@ import {
   configService,
   Database,
   Log,
+  Media,
   Openai,
   ProviderSession,
   QrCode,
   S3,
 } from '@config/env.config';
 import { BadRequestException, InternalServerErrorException, NotFoundException } from '@exceptions';
-import ffmpegPath from '@ffmpeg-installer/ffmpeg';
 import { Boom } from '@hapi/boom';
 import { createId as cuid } from '@paralleldrive/cuid2';
 import { Instance, InstanceConnectionStatus, Message, Prisma } from '@prisma/client';
+import { limitConcurrency } from '@utils/bootConnect';
 import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
 import { jsonPath } from '@utils/jsonPath';
@@ -190,65 +191,115 @@ export type ChatRaw = {
 };
 
 const groupMetadataCache = new CacheService(new CacheEngine(configService, 'groups').getEngine());
+const silentPinoLogger = P({ level: 'error' });
+
+// Configure Sharp native libvips memory cache & thread pool for low-resource containers
+const initialMediaConfig = configService.get<Media>('MEDIA');
+if (initialMediaConfig) {
+  sharp.cache(initialMediaConfig.SHARP_CACHE);
+  sharp.concurrency(initialMediaConfig.SHARP_CONCURRENCY);
+}
+
+// Concurrency semaphore for FFmpeg audio conversions to prevent CPU/RAM spikes on low-vCPU hosts
+let activeFfmpegJobs = 0;
+const ffmpegWaitQueue: Array<() => void> = [];
+
+async function runWithFfmpegLimit<T>(fn: () => Promise<T>): Promise<T> {
+  const maxConcurrent = Math.max(1, configService.get<Media>('MEDIA')?.FFMPEG_CONCURRENCY || 1);
+  if (activeFfmpegJobs >= maxConcurrent) {
+    await new Promise<void>((resolve) => ffmpegWaitQueue.push(resolve));
+  }
+  activeFfmpegJobs++;
+  try {
+    return await fn();
+  } finally {
+    activeFfmpegJobs--;
+    const next = ffmpegWaitQueue.shift();
+    if (next) next();
+  }
+}
+
+let cachedFfmpegPath: string | null = null;
+function resolveFfmpegBinary(): string {
+  if (process.env.FFMPEG_PATH) {
+    return process.env.FFMPEG_PATH;
+  }
+  if (!cachedFfmpegPath) {
+    try {
+      // Lazy-load optional static ffmpeg installer only when system FFMPEG_PATH is not configured
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const installer = require('@ffmpeg-installer/ffmpeg');
+      cachedFfmpegPath = installer?.path || 'ffmpeg';
+    } catch {
+      cachedFfmpegPath = 'ffmpeg';
+    }
+  }
+  return cachedFfmpegPath;
+}
 
 // Adicione a função getVideoDuration no início do arquivo
 async function getVideoDuration(input: Buffer | string | Readable): Promise<number> {
   const MediaInfoFactory = (await import('mediainfo.js')).default;
   const mediainfo = await MediaInfoFactory({ format: 'JSON' });
 
-  let fileSize: number;
-  let readChunk: (size: number, offset: number) => Promise<Buffer>;
+  try {
+    let fileSize: number;
+    let readChunk: (size: number, offset: number) => Promise<Buffer>;
 
-  if (Buffer.isBuffer(input)) {
-    fileSize = input.length;
-    readChunk = async (size: number, offset: number): Promise<Buffer> => {
-      return input.slice(offset, offset + size);
-    };
-  } else if (typeof input === 'string') {
-    const fs = await import('fs');
-    const stat = await fs.promises.stat(input);
-    fileSize = stat.size;
-    const fd = await fs.promises.open(input, 'r');
+    if (Buffer.isBuffer(input)) {
+      fileSize = input.length;
+      readChunk = async (size: number, offset: number): Promise<Buffer> => {
+        return input.slice(offset, offset + size);
+      };
+    } else if (typeof input === 'string') {
+      const fs = await import('fs');
+      const stat = await fs.promises.stat(input);
+      fileSize = stat.size;
+      const fd = await fs.promises.open(input, 'r');
 
-    readChunk = async (size: number, offset: number): Promise<Buffer> => {
-      const buffer = Buffer.alloc(size);
-      await fd.read(buffer, 0, size, offset);
-      return buffer;
-    };
+      readChunk = async (size: number, offset: number): Promise<Buffer> => {
+        const buffer = Buffer.alloc(size);
+        await fd.read(buffer, 0, size, offset);
+        return buffer;
+      };
 
-    try {
-      const result = await mediainfo.analyzeData(() => fileSize, readChunk);
-      const jsonResult = JSON.parse(result);
+      try {
+        const result = await mediainfo.analyzeData(() => fileSize, readChunk);
+        const jsonResult = JSON.parse(result);
 
-      const generalTrack = jsonResult.media.track.find((t: any) => t['@type'] === 'General');
-      const duration = generalTrack.Duration;
+        const generalTrack = jsonResult.media.track.find((t: any) => t['@type'] === 'General');
+        const duration = generalTrack.Duration;
 
-      return Math.round(parseFloat(duration));
-    } finally {
-      await fd.close();
+        return Math.round(parseFloat(duration));
+      } finally {
+        await fd.close();
+      }
+    } else if (input instanceof Readable) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of input) {
+        chunks.push(chunk);
+      }
+      const data = Buffer.concat(chunks);
+      fileSize = data.length;
+
+      readChunk = async (size: number, offset: number): Promise<Buffer> => {
+        return data.slice(offset, offset + size);
+      };
+    } else {
+      throw new Error('Tipo de entrada não suportado');
     }
-  } else if (input instanceof Readable) {
-    const chunks: Buffer[] = [];
-    for await (const chunk of input) {
-      chunks.push(chunk);
-    }
-    const data = Buffer.concat(chunks);
-    fileSize = data.length;
 
-    readChunk = async (size: number, offset: number): Promise<Buffer> => {
-      return data.slice(offset, offset + size);
-    };
-  } else {
-    throw new Error('Tipo de entrada não suportado');
+    const result = await mediainfo.analyzeData(() => fileSize, readChunk);
+    const jsonResult = JSON.parse(result);
+
+    const generalTrack = jsonResult.media.track.find((t: any) => t['@type'] === 'General');
+    const duration = generalTrack.Duration;
+
+    return Math.round(parseFloat(duration));
+  } finally {
+    // Always release WASM heap memory
+    mediainfo.close();
   }
-
-  const result = await mediainfo.analyzeData(() => fileSize, readChunk);
-  const jsonResult = JSON.parse(result);
-
-  const generalTrack = jsonResult.media.track.find((t: any) => t['@type'] === 'General');
-  const duration = generalTrack.Duration;
-
-  return Math.round(parseFloat(duration));
 }
 
 function normalizeListType(listMessage?: proto.Message.IListMessage | null): void {
@@ -284,8 +335,19 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private authStateProvider: AuthStateProvider;
-  private readonly msgRetryCounterCache: CacheStore = new NodeCache();
-  private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 300000, useClones: false });
+  private readonly msgRetryCounterCache: NodeCache = new NodeCache({
+    stdTTL: 300,
+    checkperiod: 60,
+    maxKeys: 1000,
+    useClones: false,
+  });
+  private readonly userDevicesCache: NodeCache = new NodeCache({
+    stdTTL: 300,
+    checkperiod: 60,
+    maxKeys: 2000,
+    useClones: false,
+  });
+  private chatwootCronTask?: ReturnType<typeof cron.schedule>;
   private endSession = false;
   private isDeleting = false; // Flag to prevent reconnection during deletion
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
@@ -331,11 +393,62 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.stateConnection;
   }
 
+  public async destroy() {
+    this.isDeleting = true;
+    this.endSession = true;
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+
+    if (this.chatwootCronTask) {
+      try {
+        this.chatwootCronTask.stop();
+      } catch {
+        // ignore
+      }
+      this.chatwootCronTask = undefined;
+    }
+
+    this.messageProcessor.onDestroy();
+
+    try {
+      this.msgRetryCounterCache.close();
+      this.userDevicesCache.close();
+    } catch {
+      // ignore
+    }
+
+    if (this.client) {
+      try {
+        this.client.ws?.close();
+        this.client.end(new Error('Instance destroyed'));
+      } catch {
+        // ignore — ws may already be closed
+      }
+    }
+  }
+
   public async logoutInstance() {
     // Mark instance as deleting to prevent reconnection attempts.
     this.isDeleting = true;
     this.endSession = true;
     const eventOrder = ++this.connectionEventOrder;
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+
+    if (this.chatwootCronTask) {
+      try {
+        this.chatwootCronTask.stop();
+      } catch {
+        // ignore
+      }
+      this.chatwootCronTask = undefined;
+    }
 
     this.messageProcessor.onDestroy();
 
@@ -911,6 +1024,7 @@ export class BaileysStartupService extends ChannelStartupService {
       }
     }
 
+    const baileysConfig = this.configService.get<Baileys>('BAILEYS');
     const socketConfig: UserFacingSocketConfig = {
       ...options,
       version,
@@ -918,10 +1032,10 @@ export class BaileysStartupService extends ChannelStartupService {
       printQRInTerminal: false,
       auth: {
         creds: this.instance.authState.state.creds,
-        keys: makeCacheableSignalKeyStore(this.instance.authState.state.keys, P({ level: 'error' }) as any),
+        keys: makeCacheableSignalKeyStore(this.instance.authState.state.keys, silentPinoLogger as any),
       },
-      msgRetryCounterCache: this.msgRetryCounterCache,
-      generateHighQualityLinkPreview: true,
+      msgRetryCounterCache: this.msgRetryCounterCache as unknown as CacheStore,
+      generateHighQualityLinkPreview: baileysConfig?.HIGH_QUALITY_LINK_PREVIEW ?? true,
       getMessage: (key) => this.getMessageForBaileys(key),
       // Removido browserOptions para usar Multi-Device nativo (não WebClient)
       markOnlineOnConnect: this.localSettings.alwaysOnline,
@@ -948,7 +1062,7 @@ export class BaileysStartupService extends ChannelStartupService {
         return this.historySyncNotification(msg);
       },
       cachedGroupMetadata: this.getGroupMetadataCache,
-      userDevicesCache: this.userDevicesCache,
+      userDevicesCache: this.userDevicesCache as unknown as CacheStore,
       transactionOpts: { maxCommitRetries: 10, delayBetweenTriesMs: 3000 },
       patchMessageBeforeSending(message) {
         normalizeListType(message.deviceSentMessage?.message?.listMessage);
@@ -980,13 +1094,11 @@ export class BaileysStartupService extends ChannelStartupService {
     this.eventHandler();
 
     this.client.ws.on('CB:call', (packet) => {
-      console.log('CB:call', packet);
       const payload = { event: 'CB:call', packet: packet };
       this.sendDataWebhook(Events.CALL, payload, true, ['websocket']);
     });
 
     this.client.ws.on('CB:ack,class:call', (packet) => {
-      console.log('CB:ack,class:call', packet);
       const payload = { event: 'CB:ack,class:call', packet: packet };
       this.sendDataWebhook(Events.CALL, payload, true, ['websocket']);
     });
@@ -1055,15 +1167,20 @@ export class BaileysStartupService extends ChannelStartupService {
 
   private readonly chatHandle = {
     'chats.upsert': async (chats: Chat[]) => {
-      const existingChatIds = await this.prismaRepository.chat.findMany({
-        where: { instanceId: this.instanceId },
-        select: { remoteJid: true },
-      });
+      const saveChats = this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS;
+      let existingChatIdSet: Set<string> = new Set();
 
-      const existingChatIdSet = new Set(existingChatIds.map((chat) => chat.remoteJid));
+      if (saveChats && chats.length > 0) {
+        const incomingIds = chats.map((chat) => chat.id);
+        const existingChatIds = await this.prismaRepository.chat.findMany({
+          where: { instanceId: this.instanceId, remoteJid: { in: incomingIds } },
+          select: { remoteJid: true },
+        });
+        existingChatIdSet = new Set(existingChatIds.map((chat) => chat.remoteJid));
+      }
 
       const chatsToInsert: ChatRaw[] = chats
-        .filter((chat) => !existingChatIdSet?.has(chat.id))
+        .filter((chat) => !existingChatIdSet.has(chat.id))
         .map((chat) => ({
           remoteJid: chat.id,
           instanceId: this.instanceId,
@@ -1073,9 +1190,8 @@ export class BaileysStartupService extends ChannelStartupService {
 
       this.sendDataWebhook(Events.CHATS_UPSERT, chatsToInsert);
 
-      if (chatsToInsert.length > 0) {
-        if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS)
-          await this.prismaRepository.chat.createMany({ data: chatsToInsert, skipDuplicates: true });
+      if (saveChats && chatsToInsert.length > 0) {
+        await this.prismaRepository.chat.createMany({ data: chatsToInsert, skipDuplicates: true });
       }
     },
 
@@ -1101,19 +1217,24 @@ export class BaileysStartupService extends ChannelStartupService {
 
       this.sendDataWebhook(Events.CHATS_UPDATE, chatsRaw);
 
-      for (const chat of chats) {
-        await this.prismaRepository.chat.updateMany({
-          where: { instanceId: this.instanceId, remoteJid: chat.id, name: chat.name },
-          data: { remoteJid: chat.id },
-        });
+      if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
+        for (const chat of chats) {
+          if (chat.id && chat.name) {
+            await this.prismaRepository.chat.updateMany({
+              where: { instanceId: this.instanceId, remoteJid: chat.id },
+              data: { name: chat.name },
+            });
+          }
+        }
       }
     },
 
     'chats.delete': async (chats: string[]) => {
-      chats.forEach(
-        async (chat) =>
-          await this.prismaRepository.chat.deleteMany({ where: { instanceId: this.instanceId, remoteJid: chat } }),
-      );
+      if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS && chats.length > 0) {
+        await this.prismaRepository.chat.deleteMany({
+          where: { instanceId: this.instanceId, remoteJid: { in: chats } },
+        });
+      }
 
       this.sendDataWebhook(Events.CHATS_DELETE, [...chats]);
     },
@@ -1157,13 +1278,31 @@ export class BaileysStartupService extends ChannelStartupService {
           );
         }
 
-        const updatedContacts = await Promise.all(
-          contacts.map(async (contact) => ({
-            remoteJid: contact.id,
-            pushName: contact?.name || contact?.verifiedName || contact.id.split('@')[0],
-            profilePicUrl: (await this.profilePicture(contact.id)).profilePictureUrl,
-            instanceId: this.instanceId,
-          })),
+        const skipProfilePic = this.configService.get<Baileys>('BAILEYS')?.SKIP_CONTACT_PROFILE_PIC_ON_UPSERT;
+        if (skipProfilePic) {
+          return;
+        }
+
+        const updatedContacts: Array<{
+          remoteJid: string;
+          pushName: string;
+          profilePicUrl: string;
+          instanceId: string;
+        }> = [];
+        await limitConcurrency(
+          contacts,
+          5,
+          async (contact) => {
+            updatedContacts.push({
+              remoteJid: contact.id,
+              pushName: contact?.name || contact?.verifiedName || contact.id.split('@')[0],
+              profilePicUrl: (await this.profilePicture(contact.id)).profilePictureUrl,
+              instanceId: this.instanceId,
+            });
+          },
+          (error) => {
+            this.logger.warn(`contacts.upsert profilePicture failed: ${(error as Error)?.message ?? String(error)}`);
+          },
         );
 
         if (updatedContacts.length > 0) {
@@ -1356,9 +1495,10 @@ export class BaileysStartupService extends ChannelStartupService {
         }
 
         if (this.configService.get<Database>('DATABASE').SAVE_DATA.HISTORIC) {
-          const chatsToCreateMany = JSON.parse(JSON.stringify(chatsRaw)).map((chat) => {
-            delete chat.remoteLid;
-            return chat;
+          const chatsToCreateMany = chatsRaw.map((chat: any) => {
+            const copy = { ...chat };
+            delete copy.remoteLid;
+            return copy;
           });
 
           await this.prismaRepository.chat.createMany({ data: chatsToCreateMany, skipDuplicates: true });
@@ -1369,23 +1509,34 @@ export class BaileysStartupService extends ChannelStartupService {
         this.sendDataWebhook(Events.CHATS_SET, chatsRaw);
 
         const messagesRaw: any[] = [];
+        const saveHistoric = this.configService.get<Database>('DATABASE').SAVE_DATA.HISTORIC;
+        const chatwootImportEnabled =
+          this.configService.get<Chatwoot>('CHATWOOT').ENABLED &&
+          this.localChatwoot?.enabled &&
+          this.localChatwoot.importMessages;
 
-        const messagesRepository: Set<string> = new Set(
-          chatwootImport.getRepositoryMessagesCache(instance) ??
-            (
-              await this.prismaRepository.message.findMany({
-                select: { key: true },
-                where: { instanceId: this.instanceId },
-              })
-            ).map((message) => {
-              const key = message.key as { id: string };
-
-              return key.id;
-            }),
-        );
-
-        if (chatwootImport.getRepositoryMessagesCache(instance) === null) {
-          chatwootImport.setRepositoryMessagesCache(instance, messagesRepository);
+        let messagesRepository: Set<string> = new Set();
+        if (chatwootImportEnabled) {
+          const cachedSet = chatwootImport.getRepositoryMessagesCache(instance);
+          if (cachedSet) {
+            messagesRepository = new Set(cachedSet);
+          } else {
+            const existing = await this.prismaRepository.message.findMany({
+              select: { key: true },
+              where: { instanceId: this.instanceId },
+            });
+            messagesRepository = new Set(existing.map((message) => (message.key as { id: string }).id));
+            chatwootImport.setRepositoryMessagesCache(instance, messagesRepository);
+          }
+        } else if (saveHistoric && messages.length > 0) {
+          // Avoid loading the entire message table into RAM and never leak into chatwootImport cache
+          const existing = await this.prismaRepository.message.findMany({
+            select: { key: true },
+            where: { instanceId: this.instanceId },
+            orderBy: { messageTimestamp: 'desc' },
+            take: Math.max(messages.length * 2, 1000),
+          });
+          messagesRepository = new Set(existing.map((message) => (message.key as { id: string }).id));
         }
 
         for (const m of messages) {
@@ -1562,21 +1713,21 @@ export class BaileysStartupService extends ChannelStartupService {
             continue;
           }
 
-          const existingChat = await this.prismaRepository.chat.findFirst({
-            where: { instanceId: this.instanceId, remoteJid: received.key.remoteJid },
-            select: { id: true, name: true },
-          });
+          if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
+            const existingChat = await this.prismaRepository.chat.findFirst({
+              where: { instanceId: this.instanceId, remoteJid: received.key.remoteJid },
+              select: { id: true, name: true },
+            });
 
-          if (
-            existingChat &&
-            received.pushName &&
-            existingChat.name !== received.pushName &&
-            received.pushName.trim().length > 0 &&
-            !received.key.fromMe &&
-            !received.key.remoteJid.includes('@g.us')
-          ) {
-            this.sendDataWebhook(Events.CHATS_UPSERT, [{ ...existingChat, name: received.pushName }]);
-            if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
+            if (
+              existingChat &&
+              received.pushName &&
+              existingChat.name !== received.pushName &&
+              received.pushName.trim().length > 0 &&
+              !received.key.fromMe &&
+              !received.key.remoteJid.includes('@g.us')
+            ) {
+              this.sendDataWebhook(Events.CHATS_UPSERT, [{ ...existingChat, name: received.pushName }]);
               try {
                 await this.prismaRepository.chat.update({
                   where: { id: existingChat.id },
@@ -1881,27 +2032,14 @@ export class BaileysStartupService extends ChannelStartupService {
             pushName: messageRaw.pushName,
           });
 
-          const contact = await this.prismaRepository.contact.findFirst({
-            where: { remoteJid: received.key.remoteJid, instanceId: this.instanceId },
-          });
+          const saveContacts = this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS;
+          const chatwootEnabled = this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled;
 
-          const contactRaw: {
-            remoteJid: string;
-            pushName: string;
-            profilePicUrl?: string;
-            instanceId: string;
-          } = {
-            remoteJid: received.key.remoteJid,
-            pushName: received.key.fromMe ? '' : received.key.fromMe == null ? '' : received.pushName,
-            profilePicUrl: (await this.profilePicture(received.key.remoteJid)).profilePictureUrl,
-            instanceId: this.instanceId,
-          };
-
-          if (contactRaw.remoteJid === 'status@broadcast') {
+          if (received.key.remoteJid === 'status@broadcast') {
             continue;
           }
 
-          if (contactRaw.remoteJid.includes('@s.whatsapp') || contactRaw.remoteJid.includes('@lid')) {
+          if (received.key.remoteJid.includes('@s.whatsapp') || received.key.remoteJid.includes('@lid')) {
             await saveOnWhatsappCache([
               {
                 remoteJid:
@@ -1914,10 +2052,33 @@ export class BaileysStartupService extends ChannelStartupService {
             ]);
           }
 
+          if (!saveContacts && !chatwootEnabled) {
+            continue;
+          }
+
+          const contact = saveContacts
+            ? await this.prismaRepository.contact.findFirst({
+                where: { remoteJid: received.key.remoteJid, instanceId: this.instanceId },
+              })
+            : null;
+
+          const skipPic = this.configService.get<Baileys>('BAILEYS')?.SKIP_CONTACT_PROFILE_PIC_ON_UPSERT;
+          const contactRaw: {
+            remoteJid: string;
+            pushName: string;
+            profilePicUrl?: string;
+            instanceId: string;
+          } = {
+            remoteJid: received.key.remoteJid,
+            pushName: received.key.fromMe ? '' : received.key.fromMe == null ? '' : received.pushName,
+            profilePicUrl: skipPic ? undefined : (await this.profilePicture(received.key.remoteJid)).profilePictureUrl,
+            instanceId: this.instanceId,
+          };
+
           if (contact) {
             this.sendDataWebhook(Events.CONTACTS_UPDATE, contactRaw);
 
-            if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
+            if (chatwootEnabled) {
               await this.chatwootService.eventWhatsapp(
                 Events.CONTACTS_UPDATE,
                 { instanceName: this.instance.name, instanceId: this.instanceId },
@@ -1925,7 +2086,7 @@ export class BaileysStartupService extends ChannelStartupService {
               );
             }
 
-            if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS)
+            if (saveContacts)
               await this.prismaRepository.contact.upsert({
                 where: { remoteJid_instanceId: { remoteJid: contactRaw.remoteJid, instanceId: contactRaw.instanceId } },
                 create: contactRaw,
@@ -1937,7 +2098,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
           this.sendDataWebhook(Events.CONTACTS_UPSERT, contactRaw);
 
-          if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS)
+          if (saveContacts)
             await this.prismaRepository.contact.upsert({
               where: { remoteJid_instanceId: { remoteJid: contactRaw.remoteJid, instanceId: contactRaw.instanceId } },
               update: contactRaw,
@@ -1975,7 +2136,6 @@ export class BaileysStartupService extends ChannelStartupService {
         const cached = await this.baileysCache.get(updateKey);
 
         const secondsSinceEpoch = Math.floor(Date.now() / 1000);
-        console.log('CACHE:', { cached, updateKey, messageTimestamp: update.messageTimestamp, secondsSinceEpoch });
 
         if (
           (update.messageTimestamp && update.messageTimestamp === cached) ||
@@ -2146,15 +2306,15 @@ export class BaileysStartupService extends ChannelStartupService {
             await this.prismaRepository.messageUpdate.create({ data: messageData });
           }
 
-          const existingChat = await this.prismaRepository.chat.findFirst({
-            where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
-          });
+          if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
+            const existingChat = await this.prismaRepository.chat.findFirst({
+              where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
+            });
 
-          if (existingChat) {
-            const chatToInsert = { remoteJid: message.remoteJid, instanceId: this.instanceId, unreadMessages: 0 };
+            if (existingChat) {
+              const chatToInsert = { remoteJid: message.remoteJid, instanceId: this.instanceId, unreadMessages: 0 };
 
-            this.sendDataWebhook(Events.CHATS_UPSERT, [chatToInsert]);
-            if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
+              this.sendDataWebhook(Events.CHATS_UPSERT, [chatToInsert]);
               try {
                 await this.prismaRepository.chat.update({ where: { id: existingChat.id }, data: chatToInsert });
               } catch {
@@ -2511,6 +2671,11 @@ export class BaileysStartupService extends ChannelStartupService {
           this.chatwootService.importHistoryMessages(instance);
         }, 10000);
       }
+    }
+
+    const baileysConfig = this.configService.get<Baileys>('BAILEYS');
+    if (baileysConfig && !baileysConfig.SYNC_HISTORY_ENABLED && !this.localSettings.syncFullHistory) {
+      return false;
     }
 
     return true;
@@ -3427,7 +3592,7 @@ export class BaileysStartupService extends ChannelStartupService {
         mimetype = mimeTypes.lookup(mediaMessage.fileName);
 
         if (!mimetype && isURL(mediaMessage.media)) {
-          let config: any = { responseType: 'arraybuffer', ...publicHttpAgents() };
+          let config: any = { ...publicHttpAgents(), timeout: 10000 };
 
           if (this.localProxy?.enabled) {
             config = {
@@ -3442,7 +3607,12 @@ export class BaileysStartupService extends ChannelStartupService {
             };
           }
 
-          const response = await axios.get(mediaMessage.media, config);
+          let response;
+          try {
+            response = await axios.head(mediaMessage.media, config);
+          } catch {
+            response = await axios.get(mediaMessage.media, { ...config, responseType: 'arraybuffer' });
+          }
 
           mimetype = response.headers['content-type'] as string;
         }
@@ -3672,68 +3842,90 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async processAudioMp4(audio: string) {
-    let inputStream: PassThrough;
+    return runWithFfmpegLimit(async () => {
+      let inputStream: PassThrough;
 
-    if (isURL(audio)) {
-      const response = await axios.get(audio, { responseType: 'stream' });
-      inputStream = response.data;
-    } else {
-      const audioBuffer = Buffer.from(audio, 'base64');
-      inputStream = new PassThrough();
-      inputStream.end(audioBuffer);
-    }
+      if (isURL(audio)) {
+        const response = await axios.get(audio, { responseType: 'stream' });
+        inputStream = response.data;
+      } else {
+        const audioBuffer = Buffer.from(audio, 'base64');
+        inputStream = new PassThrough();
+        inputStream.end(audioBuffer);
+      }
 
-    return new Promise<Buffer>((resolve, reject) => {
-      const ffmpegProcess = spawn(ffmpegPath.path, [
-        '-i',
-        'pipe:0',
-        '-vn',
-        '-ab',
-        '128k',
-        '-ar',
-        '44100',
-        '-f',
-        'mp4',
-        '-movflags',
-        'frag_keyframe+empty_moov',
-        'pipe:1',
-      ]);
+      const timeoutMs = this.configService.get<Media>('MEDIA')?.FFMPEG_TIMEOUT_MS || 30000;
 
-      const outputChunks: Buffer[] = [];
-      let stderrData = '';
+      return new Promise<Buffer>((resolve, reject) => {
+        const ffmpegProcess = spawn(resolveFfmpegBinary(), [
+          '-i',
+          'pipe:0',
+          '-vn',
+          '-ab',
+          '128k',
+          '-ar',
+          '44100',
+          '-f',
+          'mp4',
+          '-movflags',
+          'frag_keyframe+empty_moov',
+          'pipe:1',
+        ]);
 
-      ffmpegProcess.stdout.on('data', (chunk) => {
-        outputChunks.push(chunk);
-      });
+        const outputChunks: Buffer[] = [];
+        let stderrData = '';
+        let settled = false;
 
-      ffmpegProcess.stderr.on('data', (data) => {
-        stderrData += data.toString();
-        this.logger.verbose(`ffmpeg stderr: ${data}`);
-      });
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            ffmpegProcess.kill('SIGKILL');
+            reject(new Error(`ffmpeg mp4 conversion timed out after ${timeoutMs}ms`));
+          }
+        }, timeoutMs);
 
-      ffmpegProcess.on('error', (error) => {
-        console.error('Error in ffmpeg process', error);
-        reject(error);
-      });
+        ffmpegProcess.stdout.on('data', (chunk) => {
+          outputChunks.push(chunk);
+        });
 
-      ffmpegProcess.on('close', (code) => {
-        if (code === 0) {
-          this.logger.verbose('Audio converted to mp4');
-          const outputBuffer = Buffer.concat(outputChunks);
-          resolve(outputBuffer);
-        } else {
-          this.logger.error(`ffmpeg exited with code ${code}`);
-          this.logger.error(`ffmpeg stderr: ${stderrData}`);
-          reject(new Error(`ffmpeg exited with code ${code}: ${stderrData}`));
-        }
-      });
+        ffmpegProcess.stderr.on('data', (data) => {
+          stderrData += data.toString();
+          this.logger.verbose(`ffmpeg stderr: ${data}`);
+        });
 
-      inputStream.pipe(ffmpegProcess.stdin);
+        ffmpegProcess.on('error', (error) => {
+          clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            reject(error);
+          }
+        });
 
-      inputStream.on('error', (err) => {
-        console.error('Error in inputStream', err);
-        ffmpegProcess.stdin.end();
-        reject(err);
+        ffmpegProcess.on('close', (code) => {
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          if (code === 0) {
+            this.logger.verbose('Audio converted to mp4');
+            const outputBuffer = Buffer.concat(outputChunks);
+            resolve(outputBuffer);
+          } else {
+            this.logger.error(`ffmpeg exited with code ${code}`);
+            this.logger.error(`ffmpeg stderr: ${stderrData}`);
+            reject(new Error(`ffmpeg exited with code ${code}: ${stderrData}`));
+          }
+        });
+
+        inputStream.pipe(ffmpegProcess.stdin);
+
+        inputStream.on('error', (err) => {
+          clearTimeout(timer);
+          ffmpegProcess.stdin.end();
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
       });
     });
   }
@@ -3761,83 +3953,111 @@ export class BaileysStartupService extends ChannelStartupService {
       this.logger.verbose('Audio converted');
       return Buffer.from(data.audio, 'base64');
     } else {
-      let inputAudioStream: PassThrough;
+      return runWithFfmpegLimit(async () => {
+        let inputAudioStream: PassThrough;
 
-      if (isURL(audio)) {
-        const timestamp = new Date().getTime();
-        const parsedURL = new URL(audio);
-        parsedURL.searchParams.set('timestamp', timestamp.toString());
-        const url = parsedURL.toString();
+        if (isURL(audio)) {
+          const timestamp = new Date().getTime();
+          const parsedURL = new URL(audio);
+          parsedURL.searchParams.set('timestamp', timestamp.toString());
+          const url = parsedURL.toString();
 
-        const config: any = { responseType: 'stream', ...publicHttpAgents() };
+          const config: any = { responseType: 'stream', ...publicHttpAgents() };
 
-        const response = await axios.get(url, config);
-        inputAudioStream = response.data.pipe(new PassThrough());
-      } else {
-        const audioBuffer = Buffer.from(audio, 'base64');
-        inputAudioStream = new PassThrough();
-        inputAudioStream.end(audioBuffer);
-      }
-
-      const isLpcm = isURL(audio) && /\.lpcm($|\?)/i.test(audio);
-
-      return new Promise((resolve, reject) => {
-        const outputAudioStream = new PassThrough();
-        const chunks: Buffer[] = [];
-
-        outputAudioStream.on('data', (chunk) => chunks.push(chunk));
-        outputAudioStream.on('end', () => {
-          const outputBuffer = Buffer.concat(chunks);
-          resolve(outputBuffer);
-        });
-
-        outputAudioStream.on('error', (error) => {
-          console.log('error', error);
-          reject(error);
-        });
-
-        ffmpeg.setFfmpegPath(ffmpegPath.path);
-
-        let command = ffmpeg(inputAudioStream);
-
-        if (isLpcm) {
-          this.logger.verbose('Detected LPCM input – applying raw PCM settings');
-          command = command.inputFormat('s16le').inputOptions(['-ar', '24000', '-ac', '1']);
+          const response = await axios.get(url, config);
+          inputAudioStream = response.data.pipe(new PassThrough());
+        } else {
+          const audioBuffer = Buffer.from(audio, 'base64');
+          inputAudioStream = new PassThrough();
+          inputAudioStream.end(audioBuffer);
         }
 
-        command
-          .outputFormat('ogg')
-          .noVideo()
-          .audioCodec('libopus')
-          .addOutputOptions('-avoid_negative_ts make_zero')
-          .audioBitrate('48k')
-          .audioFrequency(48000)
-          .audioChannels(1)
-          .outputOptions([
-            '-write_xing',
-            '0',
-            '-compression_level',
-            '10',
-            '-application',
-            'voip',
-            '-fflags',
-            '+bitexact',
-            '-flags',
-            '+bitexact',
-            '-id3v2_version',
-            '0',
-            '-map_metadata',
-            '-1',
-            '-map_chapters',
-            '-1',
-            '-write_bext',
-            '0',
-          ])
-          .pipe(outputAudioStream, { end: true })
-          .on('error', function (error) {
-            console.log('error', error);
-            reject(error);
+        const isLpcm = isURL(audio) && /\.lpcm($|\?)/i.test(audio);
+        const mediaConfig = this.configService.get<Media>('MEDIA');
+        const compressionLevel = String(mediaConfig?.FFMPEG_OPUS_COMPRESSION_LEVEL ?? 5);
+        const timeoutMs = mediaConfig?.FFMPEG_TIMEOUT_MS || 30000;
+
+        return new Promise<Buffer>((resolve, reject) => {
+          const outputAudioStream = new PassThrough();
+          const chunks: Buffer[] = [];
+          let settled = false;
+
+          ffmpeg.setFfmpegPath(resolveFfmpegBinary());
+
+          let command = ffmpeg(inputAudioStream);
+
+          if (isLpcm) {
+            this.logger.verbose('Detected LPCM input – applying raw PCM settings');
+            command = command.inputFormat('s16le').inputOptions(['-ar', '24000', '-ac', '1']);
+          }
+
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              try {
+                command.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+              reject(new Error(`ffmpeg opus conversion timed out after ${timeoutMs}ms`));
+            }
+          }, timeoutMs);
+
+          outputAudioStream.on('data', (chunk) => chunks.push(chunk));
+          outputAudioStream.on('end', () => {
+            clearTimeout(timer);
+            if (!settled) {
+              settled = true;
+              const outputBuffer = Buffer.concat(chunks);
+              resolve(outputBuffer);
+            }
           });
+
+          outputAudioStream.on('error', (error) => {
+            clearTimeout(timer);
+            if (!settled) {
+              settled = true;
+              reject(error);
+            }
+          });
+
+          command
+            .outputFormat('ogg')
+            .noVideo()
+            .audioCodec('libopus')
+            .addOutputOptions('-avoid_negative_ts make_zero')
+            .audioBitrate('48k')
+            .audioFrequency(48000)
+            .audioChannels(1)
+            .outputOptions([
+              '-write_xing',
+              '0',
+              '-compression_level',
+              compressionLevel,
+              '-application',
+              'voip',
+              '-fflags',
+              '+bitexact',
+              '-flags',
+              '+bitexact',
+              '-id3v2_version',
+              '0',
+              '-map_metadata',
+              '-1',
+              '-map_chapters',
+              '-1',
+              '-write_bext',
+              '0',
+            ])
+            .pipe(outputAudioStream, { end: true })
+            .on('error', (error) => {
+              clearTimeout(timer);
+              if (!settled) {
+                settled = true;
+                reject(error);
+              }
+            });
+        });
       });
     }
   }
@@ -6035,6 +6255,9 @@ export class BaileysStartupService extends ChannelStartupService {
       const cronKey = `chatwoot:syncLostMessages`;
       await this.chatwootService.getCache()?.hSet(cronKey, this.instance.name, cronId);
 
+      if (this.chatwootCronTask) {
+        this.chatwootCronTask.stop();
+      }
       const task = cron.schedule('0,30 * * * *', async () => {
         // Check ID before executing (only if cache is available)
         const cache = this.chatwootService.getCache();
@@ -6048,6 +6271,7 @@ export class BaileysStartupService extends ChannelStartupService {
         }
         this.chatwootService.syncLostMessages({ instanceName: this.instance.name }, chatwootConfig, prepare);
       });
+      this.chatwootCronTask = task;
       task.start();
     }
   }
@@ -6119,7 +6343,7 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     const [chat, unreadMessages] = await Promise.all([
-      this.prismaRepository.chat.findFirst({ where: { remoteJid } }),
+      this.prismaRepository.chat.findFirst({ where: { instanceId: this.instanceId, remoteJid } }),
       unreadMessagesPromise,
     ]);
 

@@ -1,52 +1,64 @@
 const dotenv = require('dotenv');
 const { execSync } = require('child_process');
-const { existsSync } = require('fs');
+const { cpSync, existsSync, rmSync } = require('fs');
+const path = require('path');
 
 dotenv.config();
 
 const { DATABASE_PROVIDER } = process.env;
-const databaseProviderDefault = DATABASE_PROVIDER ?? 'postgresql';
+const databaseProviderDefault = DATABASE_PROVIDER || 'postgresql';
 
 if (!DATABASE_PROVIDER) {
   console.warn(`DATABASE_PROVIDER is not set in the .env file, using default: ${databaseProviderDefault}`);
 }
 
-// Função para determinar qual pasta de migrations usar
-// Função para determinar qual pasta de migrations usar
 function getMigrationsFolder(provider) {
   switch (provider) {
     case 'psql_bouncer':
-      return 'postgresql-migrations'; // psql_bouncer usa as migrations do postgresql
+      return 'postgresql-migrations';
     default:
       return `${provider}-migrations`;
   }
 }
 
 const migrationsFolder = getMigrationsFolder(databaseProviderDefault);
+const rawArgs = process.argv.slice(2);
+const shouldSyncMigrations = rawArgs.includes('--sync-migrations');
+const filteredArgs = rawArgs.filter((arg) => arg !== '--sync-migrations');
 
-let command = process.argv
-  .slice(2)
-  .join(' ')
-  .replace(/DATABASE_PROVIDER/g, databaseProviderDefault);
+// Cross-platform migration folder sync (works identically on Windows, Linux, macOS, Docker, and PaaS)
+if (shouldSyncMigrations) {
+  const sourceDir = path.join('prisma', migrationsFolder);
+  const targetDir = path.join('prisma', 'migrations');
+  if (existsSync(targetDir)) {
+    rmSync(targetDir, { recursive: true, force: true });
+  }
+  if (existsSync(sourceDir)) {
+    cpSync(sourceDir, targetDir, { recursive: true });
+  }
+}
 
-// Substituir referências à pasta de migrations pela pasta correta
+let command = filteredArgs.join(' ').replace(/DATABASE_PROVIDER/g, databaseProviderDefault);
+
 const migrationsPattern = new RegExp(`${databaseProviderDefault}-migrations`, 'g');
 command = command.replace(migrationsPattern, migrationsFolder);
 
-if (command.includes('rmdir') && existsSync('prisma\\migrations')) {
-  try {
-    execSync('rmdir /S /Q prisma\\migrations', { stdio: 'inherit' });
-  } catch (error) {
-    console.error(`Error removing directory: prisma\\migrations`);
-    process.exit(1);
-  }
-} else if (command.includes('rmdir')) {
-  console.warn(`Directory 'prisma\\migrations' does not exist, skipping removal.`);
+if (command.includes('rmdir') && existsSync(path.join('prisma', 'migrations'))) {
+  rmSync(path.join('prisma', 'migrations'), { recursive: true, force: true });
+}
+
+// Prisma 7 prisma.config.ts requires DATABASE_CONNECTION_URI even for `prisma generate` (which does not connect).
+const execEnv = { ...process.env };
+if (command.includes('prisma generate') && !execEnv.DATABASE_CONNECTION_URI) {
+  execEnv.DATABASE_CONNECTION_URI =
+    databaseProviderDefault === 'mysql'
+      ? 'mysql://user:pass@localhost:3306/evolution'
+      : 'postgresql://user:pass@localhost:5432/evolution';
 }
 
 try {
-  execSync(command, { stdio: 'inherit' });
-} catch (error) {
+  execSync(command, { stdio: 'inherit', env: execEnv });
+} catch {
   console.error(`Error executing command: ${command}`);
   process.exit(1);
 }

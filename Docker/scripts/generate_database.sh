@@ -1,22 +1,17 @@
-#!/bin/bash
+#!/bin/sh
+set -e
 
-source ./Docker/scripts/env_functions.sh
-
-if [ "$DOCKER_ENV" != "true" ]; then
+if [ "$DOCKER_ENV" != "true" ] && [ -f "./Docker/scripts/env_functions.sh" ]; then
+    . ./Docker/scripts/env_functions.sh
     export_env_vars
 fi
 
-if [[ "$DATABASE_PROVIDER" == "postgresql" || "$DATABASE_PROVIDER" == "mysql" || "$DATABASE_PROVIDER" == "psql_bouncer" ]]; then
-    export DATABASE_URL
-    echo "Generating database for $DATABASE_PROVIDER"
-    echo "Database URL: $DATABASE_URL"
+DATABASE_PROVIDER="${DATABASE_PROVIDER:-postgresql}"
+
+if [ "$DATABASE_PROVIDER" = "postgresql" ] || [ "$DATABASE_PROVIDER" = "mysql" ] || [ "$DATABASE_PROVIDER" = "psql_bouncer" ]; then
+    echo "Generating Prisma client for $DATABASE_PROVIDER"
     npm run db:generate
-    if [ $? -ne 0 ]; then
-        echo "Prisma generate failed"
-        exit 1
-    else
-        echo "Prisma generate succeeded"
-    fi
+    echo "Prisma generate succeeded"
 else
     echo "Error: Database provider $DATABASE_PROVIDER invalid."
     exit 1

@@ -19,6 +19,7 @@ import {
   SendTextDto,
 } from '@api/dto/sendMessage.dto';
 import { sendMessageController } from '@api/server.module';
+import { configService, Media } from '@config/env.config';
 import {
   audioMessageSchema,
   buttonsMessageSchema,
@@ -43,7 +44,11 @@ import multer from 'multer';
 
 import { HttpStatus } from './index.router';
 
-const upload = multer({ storage: multer.memoryStorage() });
+const mediaMaxBytes = (configService.get<Media>('MEDIA')?.MAX_SIZE_MB || 64) * 1024 * 1024;
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: mediaMaxBytes },
+});
 
 export class MessageRouter extends RouterBroker {
   constructor(...guards: RequestHandler[]) {

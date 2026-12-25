@@ -1,31 +1,22 @@
-#!/bin/bash
+#!/bin/sh
+set -e
 
-source ./Docker/scripts/env_functions.sh
-
-if [ "$DOCKER_ENV" != "true" ]; then
+if [ "$DOCKER_ENV" != "true" ] && [ -f "./Docker/scripts/env_functions.sh" ]; then
+    . ./Docker/scripts/env_functions.sh
     export_env_vars
 fi
 
-if [[ "$DATABASE_PROVIDER" == "postgresql" || "$DATABASE_PROVIDER" == "mysql" || "$DATABASE_PROVIDER" == "psql_bouncer" ]]; then
-    export DATABASE_URL
+DATABASE_PROVIDER="${DATABASE_PROVIDER:-postgresql}"
+
+if [ "$DATABASE_MIGRATE_ON_BOOT" = "false" ]; then
+    echo "Skipping database migrations (DATABASE_MIGRATE_ON_BOOT=false)"
+    exit 0
+fi
+
+if [ "$DATABASE_PROVIDER" = "postgresql" ] || [ "$DATABASE_PROVIDER" = "mysql" ] || [ "$DATABASE_PROVIDER" = "psql_bouncer" ]; then
     echo "Deploying migrations for $DATABASE_PROVIDER"
-    echo "Database URL: $DATABASE_URL"
-    # rm -rf ./prisma/migrations
-    # cp -r ./prisma/$DATABASE_PROVIDER-migrations ./prisma/migrations
     npm run db:deploy
-    if [ $? -ne 0 ]; then
-        echo "Migration failed"
-        exit 1
-    else
-        echo "Migration succeeded"
-    fi
-    npm run db:generate
-    if [ $? -ne 0 ]; then
-        echo "Prisma generate failed"
-        exit 1
-    else
-        echo "Prisma generate succeeded"
-    fi
+    echo "Migration succeeded"
 else
     echo "Error: Database provider $DATABASE_PROVIDER invalid."
     exit 1

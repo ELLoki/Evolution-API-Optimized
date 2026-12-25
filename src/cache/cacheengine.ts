@@ -3,7 +3,6 @@ import { CacheConf, ConfigService } from '@config/env.config';
 import { Logger } from '@config/logger.config';
 
 import { LocalCache } from './localcache';
-import { RedisCache } from './rediscache';
 
 const logger = new Logger('CacheEngine');
 
@@ -18,6 +17,9 @@ export class CacheEngine {
 
     if (cacheConf?.REDIS?.ENABLED && cacheConf?.REDIS?.URI !== '') {
       logger.verbose(`RedisCache initialized for ${module}`);
+      // Lazy-load redis driver only when Redis is enabled
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { RedisCache } = require('./rediscache');
       this.engine = new RedisCache(configService, module);
     } else if (cacheConf?.LOCAL?.ENABLED) {
       logger.verbose(`LocalCache initialized for ${module}`);

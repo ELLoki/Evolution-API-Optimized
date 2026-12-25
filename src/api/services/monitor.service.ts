@@ -8,9 +8,8 @@ import { Logger } from '@config/logger.config';
 import { INSTANCE_DIR, STORE_DIR } from '@config/path.config';
 import { NotFoundException } from '@exceptions';
 import { bootConnectDelay, limitConcurrency } from '@utils/bootConnect';
-import { execFileSync } from 'child_process';
 import EventEmitter2 from 'eventemitter2';
-import { rmSync } from 'fs';
+import { rm } from 'fs/promises';
 import { join } from 'path';
 import { setTimeout as delay } from 'timers/promises';
 
@@ -171,7 +170,7 @@ export class WAMonitoringService {
           data: { connectionStatus: 'close' },
         });
 
-        rmSync(join(INSTANCE_DIR, instance.id), { recursive: true, force: true });
+        await rm(join(INSTANCE_DIR, instance.id), { recursive: true, force: true });
 
         instanceDbId = instance.id;
         await this.prismaRepository.session.deleteMany({ where: { sessionId: instance.id } });
@@ -193,7 +192,7 @@ export class WAMonitoringService {
   public async cleaningStoreData(instanceName: string) {
     if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED) {
       const instancePath = join(STORE_DIR, 'chatwoot', instanceName);
-      execFileSync('rm', ['-rf', instancePath]);
+      await rm(instancePath, { recursive: true, force: true });
     }
 
     const instance = await this.prismaRepository.instance.findFirst({
@@ -202,7 +201,7 @@ export class WAMonitoringService {
 
     if (!instance) return;
 
-    rmSync(join(INSTANCE_DIR, instance.id), { recursive: true, force: true });
+    await rm(join(INSTANCE_DIR, instance.id), { recursive: true, force: true });
 
     await this.prismaRepository.session.deleteMany({ where: { sessionId: instance.id } });
 
@@ -436,6 +435,12 @@ export class WAMonitoringService {
         await this.cleaningStoreData(instanceName);
       } catch (error) {
         this.logger.warn(`cleaningStoreData failed for "${instanceName}": ${error?.message ?? String(error)}`);
+      }
+
+      try {
+        await this.waInstances[instanceName]?.destroy?.();
+      } catch (error) {
+        this.logger.warn(`destroy failed for "${instanceName}": ${error?.message ?? String(error)}`);
       }
 
       delete this.waInstances[instanceName];

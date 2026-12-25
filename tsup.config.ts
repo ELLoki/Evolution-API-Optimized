@@ -17,10 +17,10 @@ export default defineConfig({
   entry: ['src'],
   outDir: 'dist',
   splitting: false,
-  sourcemap: true,
+  sourcemap: process.env.BUILD_SOURCEMAP === 'true',
   clean: true,
   minify: true,
-  format: ['cjs', 'esm'],
+  format: ['cjs'],
   // shims: injeta o shim de import.meta.url no bundle CJS (necessário p/ o client Prisma 7)
   shims: true,
   // Apenas o nome exato @prisma/client é bundlado (redirecionado pelo alias para o client

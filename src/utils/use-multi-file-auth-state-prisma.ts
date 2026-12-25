@@ -27,18 +27,12 @@ export async function keyExists(sessionId: string): Promise<any> {
 }
 
 export async function saveKey(sessionId: string, keyJson: any): Promise<any> {
-  const exists = await keyExists(sessionId);
   try {
-    if (!exists)
-      return await prismaRepository.session.create({
-        data: {
-          sessionId: sessionId,
-          creds: JSON.stringify(keyJson),
-        },
-      });
-    await prismaRepository.session.update({
-      where: { sessionId: sessionId },
-      data: { creds: JSON.stringify(keyJson) },
+    const creds = JSON.stringify(keyJson);
+    return await prismaRepository.session.upsert({
+      where: { sessionId },
+      update: { creds },
+      create: { sessionId, creds },
     });
   } catch {
     return null;
@@ -47,10 +41,9 @@ export async function saveKey(sessionId: string, keyJson: any): Promise<any> {
 
 export async function getAuthKey(sessionId: string): Promise<any> {
   try {
-    const register = await keyExists(sessionId);
-    if (!register) return null;
-    const auth = await prismaRepository.session.findUnique({ where: { sessionId: sessionId } });
-    return JSON.parse(auth?.creds);
+    const auth = await prismaRepository.session.findUnique({ where: { sessionId } });
+    if (!auth?.creds) return null;
+    return JSON.parse(auth.creds);
   } catch {
     return null;
   }
@@ -58,9 +51,7 @@ export async function getAuthKey(sessionId: string): Promise<any> {
 
 async function deleteAuthKey(sessionId: string): Promise<any> {
   try {
-    const register = await keyExists(sessionId);
-    if (!register) return;
-    await prismaRepository.session.delete({ where: { sessionId: sessionId } });
+    await prismaRepository.session.deleteMany({ where: { sessionId } });
   } catch {
     return;
   }

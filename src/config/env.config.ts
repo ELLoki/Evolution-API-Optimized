@@ -7,10 +7,12 @@ export type HttpServer = {
   NAME: string;
   TYPE: 'http' | 'https';
   PORT: number;
+  HOST: string;
   URL: string;
   DISABLE_DOCS: boolean;
   DISABLE_MANAGER: boolean;
   KEEPALIVE_TIMEOUT: number;
+  BODY_LIMIT: string;
 };
 
 export type HttpMethods = 'POST' | 'GET' | 'PUT' | 'DELETE';
@@ -53,9 +55,15 @@ export type DBConnection = {
   URI: string;
   CLIENT_NAME: string;
 };
+export type DBPool = {
+  MAX: number;
+  IDLE_TIMEOUT_MS: number;
+  CONNECTION_TIMEOUT_MS: number;
+};
 export type Database = {
   CONNECTION: DBConnection;
   PROVIDER: string;
+  POOL: DBPool;
   SAVE_DATA: SaveData;
   DELETE_DATA: DeleteData;
 };
@@ -308,6 +316,7 @@ export type CacheConfRedis = {
 export type CacheConfLocal = {
   ENABLED: boolean;
   TTL: number;
+  MAX_KEYS: number;
 };
 export type SslConf = { PRIVKEY: string; FULLCHAIN: string };
 export type Webhook = {
@@ -324,13 +333,26 @@ export type Webhook = {
     JITTER_FACTOR?: number;
     NON_RETRYABLE_STATUS_CODES?: number[];
   };
+  MAX_CONCURRENT?: number;
+  MAX_QUEUE_SIZE?: number;
 };
 export type Pusher = { ENABLED: boolean; GLOBAL?: GlobalPusher; EVENTS: EventsPusher };
 export type ConfigSessionPhone = { CLIENT: string; NAME: string };
 export type Baileys = {
   VERSION?: string;
   VERSION_NEGATIVE_TTL_SECONDS: number;
+  HIGH_QUALITY_LINK_PREVIEW: boolean;
+  SYNC_HISTORY_ENABLED: boolean;
+  SKIP_CONTACT_PROFILE_PIC_ON_UPSERT: boolean;
   RECONNECT: { MAX_ATTEMPTS: number; CIRCUIT_MAX_DROPS: number; CIRCUIT_WINDOW_MS: number; STABLE_MS: number };
+};
+export type Media = {
+  MAX_SIZE_MB: number;
+  FFMPEG_CONCURRENCY: number;
+  FFMPEG_TIMEOUT_MS: number;
+  FFMPEG_OPUS_COMPRESSION_LEVEL: number;
+  SHARP_CACHE: boolean;
+  SHARP_CONCURRENCY: number;
 };
 export type QrCode = { LIMIT: number; COLOR: string };
 export type EvolutionBot = { ENABLED: boolean };
@@ -408,6 +430,8 @@ export type Facebook = {
 
 export type Sentry = {
   DSN?: string;
+  TRACES_SAMPLE_RATE: number;
+  PROFILES_SAMPLE_RATE: number;
 };
 
 export type EventEmitter = {
@@ -441,6 +465,7 @@ export interface Env {
   PUSHER: Pusher;
   CONFIG_SESSION_PHONE: ConfigSessionPhone;
   BAILEYS: Baileys;
+  MEDIA: Media;
   QRCODE: QrCode;
   EVOLUTIONBOT: EvolutionBot;
   TYPEBOT: Typebot;
@@ -461,6 +486,7 @@ export interface Env {
   FACEBOOK: Facebook;
   SENTRY: Sentry;
   EVENT_EMITTER: EventEmitter;
+  LOW_RESOURCE_MODE: boolean;
   PRODUCTION?: Production;
 }
 
@@ -484,14 +510,12 @@ export class ConfigService {
 
   private loadEnv() {
     this.env = this.envProcess();
-    this.env.PRODUCTION = process.env?.NODE_ENV === 'PROD';
-    if (process.env?.DOCKER_ENV === 'true') {
-      this.env.SERVER.TYPE = process.env.SERVER_TYPE as 'http' | 'http';
-      this.env.SERVER.PORT = Number.parseInt(process.env.SERVER_PORT) || 8080;
-    }
+    this.env.PRODUCTION = process.env?.NODE_ENV === 'PROD' || process.env?.NODE_ENV === 'production';
   }
 
   private envProcess(): Env {
+    const lowResource = process.env?.LOW_RESOURCE_MODE === 'true';
+
     // Must exceed the idle timeout of pooled clients (Go net/http: 90 s) so the client closes idle sockets first.
     // Only positive integers are accepted; 0 would disable the timeout and negatives break headersTimeout.
     const keepAliveTimeout = Number.parseInt(process.env?.SERVER_KEEPALIVE_TIMEOUT);
@@ -505,19 +529,40 @@ export class ConfigService {
 
     const versionNegativeTtl = Number(process.env.CONFIG_BAILEYS_VERSION_NEGATIVE_TTL_SECONDS);
 
+    // Universal PaaS port resolution: standard PORT (Northflank, Render, Fly.io, Railway, Cloud Run) takes precedence over SERVER_PORT
+    const resolvedPort = Number.parseInt(process.env.PORT || process.env.SERVER_PORT || '', 10) || 8080;
+
+    const poolMax = Number.parseInt(process.env.DATABASE_POOL_MAX || '', 10);
+    const poolIdleTimeout = Number.parseInt(process.env.DATABASE_POOL_IDLE_TIMEOUT_MS || '', 10);
+    const poolConnTimeout = Number.parseInt(process.env.DATABASE_POOL_CONNECTION_TIMEOUT_MS || '', 10);
+    const sentryTraces = Number.parseFloat(process.env.SENTRY_TRACES_SAMPLE_RATE || '');
+    const sentryProfiles = Number.parseFloat(process.env.SENTRY_PROFILES_SAMPLE_RATE || '');
+
     return {
       SERVER: {
         NAME: process.env?.SERVER_NAME || 'evolution',
         TYPE: (process.env.SERVER_TYPE as 'http' | 'https') || 'http',
-        PORT: Number.parseInt(process.env.SERVER_PORT) || 8080,
+        PORT: resolvedPort,
+        HOST: process.env?.SERVER_HOST || '0.0.0.0',
         URL: process.env.SERVER_URL,
         DISABLE_DOCS: process.env?.SERVER_DISABLE_DOCS === 'true',
         DISABLE_MANAGER: process.env?.SERVER_DISABLE_MANAGER === 'true',
         KEEPALIVE_TIMEOUT: Number.isInteger(keepAliveTimeout) && keepAliveTimeout > 0 ? keepAliveTimeout : 95000,
+        BODY_LIMIT: process.env?.SERVER_BODY_LIMIT || (lowResource ? '16mb' : '50mb'),
       },
       BOOT: {
-        CONNECT_CONCURRENCY: Math.max(0, Number.parseInt(process.env.BOOT_CONNECT_CONCURRENCY, 10) || 0),
-        CONNECT_JITTER_MS: Math.max(0, Number.parseInt(process.env.BOOT_CONNECT_JITTER_MS, 10) || 0),
+        CONNECT_CONCURRENCY:
+          process.env.BOOT_CONNECT_CONCURRENCY !== undefined
+            ? Math.max(0, Number.parseInt(process.env.BOOT_CONNECT_CONCURRENCY, 10) || 0)
+            : lowResource
+              ? 1
+              : 0,
+        CONNECT_JITTER_MS:
+          process.env.BOOT_CONNECT_JITTER_MS !== undefined
+            ? Math.max(0, Number.parseInt(process.env.BOOT_CONNECT_JITTER_MS, 10) || 0)
+            : lowResource
+              ? 2000
+              : 0,
       },
       CORS: {
         ORIGIN: process.env.CORS_ORIGIN?.split(',') || ['*'],
@@ -542,6 +587,11 @@ export class ConfigService {
           CLIENT_NAME: process.env.DATABASE_CONNECTION_CLIENT_NAME || 'evolution',
         },
         PROVIDER: process.env.DATABASE_PROVIDER || 'postgresql',
+        POOL: {
+          MAX: Number.isInteger(poolMax) && poolMax > 0 ? poolMax : lowResource ? 3 : 5,
+          IDLE_TIMEOUT_MS: Number.isInteger(poolIdleTimeout) && poolIdleTimeout >= 0 ? poolIdleTimeout : 30000,
+          CONNECTION_TIMEOUT_MS: Number.isInteger(poolConnTimeout) && poolConnTimeout >= 0 ? poolConnTimeout : 10000,
+        },
         SAVE_DATA: {
           INSTANCE: process.env?.DATABASE_SAVE_DATA_INSTANCE === 'true',
           NEW_MESSAGE: process.env?.DATABASE_SAVE_DATA_NEW_MESSAGE === 'true',
@@ -802,7 +852,9 @@ export class ConfigService {
       LOG: {
         LEVEL:
           (process.env?.LOG_LEVEL?.split(',') as LogLevel[]) ||
-          (['ERROR', 'WARN', 'DEBUG', 'INFO', 'LOG', 'VERBOSE', 'DARK', 'WEBHOOKS', 'WEBSOCKET'] as LogLevel[]),
+          (lowResource
+            ? (['ERROR', 'WARN', 'LOG'] as LogLevel[])
+            : (['ERROR', 'WARN', 'DEBUG', 'INFO', 'LOG', 'VERBOSE', 'DARK', 'WEBHOOKS', 'WEBSOCKET'] as LogLevel[])),
         COLOR: process.env?.LOG_COLOR === 'true',
         BAILEYS: (process.env?.LOG_BAILEYS as LogBaileys) || 'error',
       },
@@ -853,18 +905,20 @@ export class ConfigService {
           ERRORS_WEBHOOK: process.env?.WEBHOOK_EVENTS_ERRORS_WEBHOOK || '',
         },
         REQUEST: {
-          TIMEOUT_MS: Number.parseInt(process.env?.WEBHOOK_REQUEST_TIMEOUT_MS) || 30000,
+          TIMEOUT_MS: Number.parseInt(process.env?.WEBHOOK_REQUEST_TIMEOUT_MS) || (lowResource ? 10000 : 30000),
         },
         RETRY: {
-          MAX_ATTEMPTS: Number.parseInt(process.env?.WEBHOOK_RETRY_MAX_ATTEMPTS) || 10,
+          MAX_ATTEMPTS: Number.parseInt(process.env?.WEBHOOK_RETRY_MAX_ATTEMPTS) || (lowResource ? 3 : 10),
           INITIAL_DELAY_SECONDS: Number.parseInt(process.env?.WEBHOOK_RETRY_INITIAL_DELAY_SECONDS) || 5,
           USE_EXPONENTIAL_BACKOFF: process.env?.WEBHOOK_RETRY_USE_EXPONENTIAL_BACKOFF !== 'false',
-          MAX_DELAY_SECONDS: Number.parseInt(process.env?.WEBHOOK_RETRY_MAX_DELAY_SECONDS) || 300,
+          MAX_DELAY_SECONDS: Number.parseInt(process.env?.WEBHOOK_RETRY_MAX_DELAY_SECONDS) || (lowResource ? 60 : 300),
           JITTER_FACTOR: Number.parseFloat(process.env?.WEBHOOK_RETRY_JITTER_FACTOR) || 0.2,
           NON_RETRYABLE_STATUS_CODES: process.env?.WEBHOOK_RETRY_NON_RETRYABLE_STATUS_CODES?.split(',').map(Number) || [
             400, 401, 403, 404, 422,
           ],
         },
+        MAX_CONCURRENT: Number.parseInt(process.env?.WEBHOOK_MAX_CONCURRENT) || (lowResource ? 5 : 20),
+        MAX_QUEUE_SIZE: Number.parseInt(process.env?.WEBHOOK_MAX_QUEUE_SIZE) || (lowResource ? 100 : 1000),
       },
       CONFIG_SESSION_PHONE: {
         CLIENT: process.env?.CONFIG_SESSION_PHONE_CLIENT || 'Evolution API',
@@ -874,6 +928,18 @@ export class ConfigService {
         VERSION: process.env?.CONFIG_BAILEYS_VERSION,
         VERSION_NEGATIVE_TTL_SECONDS:
           Number.isSafeInteger(versionNegativeTtl) && versionNegativeTtl > 0 ? versionNegativeTtl : 0,
+        HIGH_QUALITY_LINK_PREVIEW:
+          process.env?.BAILEYS_HIGH_QUALITY_LINK_PREVIEW !== undefined
+            ? process.env.BAILEYS_HIGH_QUALITY_LINK_PREVIEW === 'true'
+            : !lowResource,
+        SYNC_HISTORY_ENABLED:
+          process.env?.BAILEYS_SYNC_HISTORY_ENABLED !== undefined
+            ? process.env.BAILEYS_SYNC_HISTORY_ENABLED === 'true'
+            : !lowResource,
+        SKIP_CONTACT_PROFILE_PIC_ON_UPSERT:
+          process.env?.BAILEYS_SKIP_CONTACT_PROFILE_PIC_ON_UPSERT !== undefined
+            ? process.env.BAILEYS_SKIP_CONTACT_PROFILE_PIC_ON_UPSERT === 'true'
+            : lowResource,
         RECONNECT: {
           MAX_ATTEMPTS: nonNegativeInteger(process.env.CONFIG_RECONNECT_MAX_ATTEMPTS, 0),
           CIRCUIT_MAX_DROPS: nonNegativeInteger(process.env.CONFIG_RECONNECT_CIRCUIT_MAX_DROPS, 0),
@@ -881,13 +947,25 @@ export class ConfigService {
           STABLE_MS: nonNegativeInteger(process.env.CONFIG_RECONNECT_STABLE_MS, 120_000),
         },
       },
+      MEDIA: {
+        MAX_SIZE_MB: Number.parseInt(process.env?.MEDIA_MAX_SIZE_MB) || (lowResource ? 16 : 64),
+        FFMPEG_CONCURRENCY: Number.parseInt(process.env?.MEDIA_FFMPEG_CONCURRENCY) || (lowResource ? 1 : 2),
+        FFMPEG_TIMEOUT_MS: Number.parseInt(process.env?.MEDIA_FFMPEG_TIMEOUT_MS) || 30000,
+        FFMPEG_OPUS_COMPRESSION_LEVEL: nonNegativeInteger(
+          process.env?.MEDIA_FFMPEG_OPUS_COMPRESSION_LEVEL,
+          lowResource ? 3 : 5,
+        ),
+        SHARP_CACHE: process.env?.SHARP_CACHE !== undefined ? process.env.SHARP_CACHE === 'true' : !lowResource,
+        SHARP_CONCURRENCY: Number.parseInt(process.env?.SHARP_CONCURRENCY) || (lowResource ? 1 : 2),
+      },
       QRCODE: {
         LIMIT: Number.parseInt(process.env.QRCODE_LIMIT) || 30,
         COLOR: process.env.QRCODE_COLOR || '#198754',
       },
       EVOLUTIONBOT: {
-        // On unless turned off: EvolutionBot ran unconditionally before this variable existed.
-        ENABLED: process.env?.EVOLUTIONBOT_ENABLED !== 'false',
+        // On unless turned off (or in low-resource mode when not explicitly enabled).
+        ENABLED:
+          process.env?.EVOLUTIONBOT_ENABLED !== undefined ? process.env.EVOLUTIONBOT_ENABLED !== 'false' : !lowResource,
       },
       TYPEBOT: {
         ENABLED: process.env?.TYPEBOT_ENABLED === 'true',
@@ -933,8 +1011,12 @@ export class ConfigService {
           SAVE_INSTANCES: process.env?.CACHE_REDIS_SAVE_INSTANCES === 'true',
         },
         LOCAL: {
-          ENABLED: process.env?.CACHE_LOCAL_ENABLED === 'true',
+          ENABLED:
+            process.env?.CACHE_LOCAL_ENABLED !== undefined
+              ? process.env.CACHE_LOCAL_ENABLED === 'true'
+              : lowResource && process.env?.CACHE_REDIS_ENABLED !== 'true',
           TTL: nonNegativeInteger(process.env?.CACHE_LOCAL_TTL, 86400),
+          MAX_KEYS: nonNegativeInteger(process.env?.CACHE_LOCAL_MAX_KEYS, lowResource ? 2000 : 5000),
         },
       },
       S3: {
@@ -963,7 +1045,7 @@ export class ConfigService {
         ALLOWED_IPS: process.env?.METRICS_ALLOWED_IPS,
       },
       TELEMETRY: {
-        ENABLED: process.env?.TELEMETRY_ENABLED === undefined || process.env?.TELEMETRY_ENABLED === 'true',
+        ENABLED: process.env?.TELEMETRY_ENABLED !== undefined ? process.env.TELEMETRY_ENABLED === 'true' : !lowResource,
         URL: process.env?.TELEMETRY_URL,
       },
       PROXY: {
@@ -988,10 +1070,13 @@ export class ConfigService {
       },
       SENTRY: {
         DSN: process.env?.SENTRY_DSN,
+        TRACES_SAMPLE_RATE: !Number.isNaN(sentryTraces) ? sentryTraces : 0.1,
+        PROFILES_SAMPLE_RATE: !Number.isNaN(sentryProfiles) ? sentryProfiles : 0.1,
       },
       EVENT_EMITTER: {
         MAX_LISTENERS: Number.parseInt(process.env?.EVENT_EMITTER_MAX_LISTENERS) || 50,
       },
+      LOW_RESOURCE_MODE: lowResource,
     };
   }
 }

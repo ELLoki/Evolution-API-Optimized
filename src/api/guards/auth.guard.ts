@@ -1,5 +1,5 @@
 import { InstanceDto } from '@api/dto/instance.dto';
-import { prismaRepository } from '@api/server.module';
+import { prismaRepository, waMonitor } from '@api/server.module';
 import { Auth, configService, Database } from '@config/env.config';
 import { Logger } from '@config/logger.config';
 import { ForbiddenException, UnauthorizedException } from '@exceptions';
@@ -27,16 +27,24 @@ async function apikey(req: Request, _: Response, next: NextFunction) {
 
   try {
     if (param?.instanceName) {
+      // Fast-path: check in-memory instance token before querying the database
+      const cachedInstance = waMonitor?.waInstances?.[param.instanceName];
+      if (cachedInstance?.token && cachedInstance.token === key) {
+        return next();
+      }
+
       const instance = await prismaRepository.instance.findUnique({
         where: { name: param.instanceName },
+        select: { token: true },
       });
-      if (instance.token === key) {
+      if (instance?.token === key) {
         return next();
       }
     } else {
       if (req.originalUrl.includes('/instance/fetchInstances') && db.SAVE_DATA.INSTANCE) {
         const instanceByKey = await prismaRepository.instance.findFirst({
           where: { token: key },
+          select: { id: true },
         });
         if (instanceByKey) {
           return next();

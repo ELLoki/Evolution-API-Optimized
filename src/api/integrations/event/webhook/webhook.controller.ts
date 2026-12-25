@@ -6,15 +6,52 @@ import { configService, Log, Webhook } from '@config/env.config';
 import { Logger } from '@config/logger.config';
 // import { BadRequestException } from '@exceptions';
 import axios, { AxiosInstance } from 'axios';
+import http from 'http';
+import https from 'https';
 import * as jwt from 'jsonwebtoken';
 
 import { EmitData, EventController, EventControllerInterface } from '../event.controller';
 
 export class WebhookController extends EventController implements EventControllerInterface {
   private readonly logger = new Logger('WebhookController');
+  private readonly httpClient: AxiosInstance;
+  private activeDeliveries = 0;
+  private readonly deliveryQueue: Array<() => void> = [];
 
   constructor(prismaRepository: PrismaRepository, waMonitor: WAMonitoringService) {
     super(prismaRepository, waMonitor, true, 'webhook');
+
+    const webhookConfig = configService.get<Webhook>('WEBHOOK');
+    const maxSockets = webhookConfig?.MAX_CONCURRENT ?? 20;
+    this.httpClient = axios.create({
+      httpAgent: new http.Agent({ keepAlive: true, maxSockets }),
+      httpsAgent: new https.Agent({ keepAlive: true, maxSockets }),
+    });
+  }
+
+  private async runWithConcurrencyLimit(task: () => Promise<void>, origin: string, url: string): Promise<void> {
+    const webhookConfig = configService.get<Webhook>('WEBHOOK');
+    const maxConcurrent = Math.max(1, webhookConfig?.MAX_CONCURRENT ?? 20);
+    const maxQueueSize = Math.max(1, webhookConfig?.MAX_QUEUE_SIZE ?? 1000);
+
+    if (this.activeDeliveries >= maxConcurrent) {
+      if (this.deliveryQueue.length >= maxQueueSize) {
+        this.logger.warn(
+          `[${origin}] Webhook queue full (${maxQueueSize}), dropping event to protect memory (url=${url})`,
+        );
+        return;
+      }
+      await new Promise<void>((resolve) => this.deliveryQueue.push(resolve));
+    }
+
+    this.activeDeliveries++;
+    try {
+      await task();
+    } finally {
+      this.activeDeliveries--;
+      const next = this.deliveryQueue.shift();
+      if (next) next();
+    }
   }
 
   override async set(instanceName: string, data: EventDto): Promise<wa.LocalWebHook> {
@@ -32,7 +69,7 @@ export class WebhookController extends EventController implements EventControlle
       }
     }
 
-    return this.prisma.webhook.upsert({
+    const result = await this.prisma.webhook.upsert({
       where: {
         instanceId: this.monitor.waInstances[instanceName].instanceId,
       },
@@ -54,6 +91,9 @@ export class WebhookController extends EventController implements EventControlle
         webhookByEvents: data.webhook.byEvents,
       },
     });
+
+    this.invalidateCache(instanceName);
+    return result;
   }
 
   public async emit({
@@ -137,13 +177,20 @@ export class WebhookController extends EventController implements EventControlle
               'User-Agent': 'EvolutionAPI-Webhook/2.3.7',
             };
 
-            const httpService = axios.create({
+            await this.runWithConcurrencyLimit(
+              () =>
+                this.retryWebhookRequest(
+                  this.httpClient,
+                  webhookData,
+                  `${origin}.sendData-Webhook`,
+                  baseURL,
+                  serverUrl,
+                  enhancedHeaders as Record<string, string>,
+                  webhookConfig.REQUEST?.TIMEOUT_MS ?? 30000,
+                ),
+              `${origin}.sendData-Webhook`,
               baseURL,
-              headers: enhancedHeaders as Record<string, string>,
-              timeout: webhookConfig.REQUEST?.TIMEOUT_MS ?? 30000,
-            });
-
-            await this.retryWebhookRequest(httpService, webhookData, `${origin}.sendData-Webhook`, baseURL, serverUrl);
+            );
           }
         } catch (error) {
           this.logger.error({
@@ -182,17 +229,19 @@ export class WebhookController extends EventController implements EventControlle
 
         try {
           if (regex.test(globalURL)) {
-            const httpService = axios.create({
-              baseURL: globalURL,
-              timeout: webhookConfig.REQUEST?.TIMEOUT_MS ?? 30000,
-            });
-
-            await this.retryWebhookRequest(
-              httpService,
-              webhookData,
+            await this.runWithConcurrencyLimit(
+              () =>
+                this.retryWebhookRequest(
+                  this.httpClient,
+                  webhookData,
+                  `${origin}.sendData-Webhook-Global`,
+                  globalURL,
+                  serverUrl,
+                  undefined,
+                  webhookConfig.REQUEST?.TIMEOUT_MS ?? 30000,
+                ),
               `${origin}.sendData-Webhook-Global`,
               globalURL,
-              serverUrl,
             );
           }
         } catch (error) {
@@ -219,6 +268,8 @@ export class WebhookController extends EventController implements EventControlle
     origin: string,
     baseURL: string,
     serverUrl: string,
+    headers?: Record<string, string>,
+    timeout?: number,
     maxRetries?: number,
     delaySeconds?: number,
   ): Promise<void> {
@@ -234,7 +285,7 @@ export class WebhookController extends EventController implements EventControlle
 
     while (attempts < maxRetryAttempts) {
       try {
-        await httpService.post('', webhookData);
+        await httpService.post(baseURL, webhookData, { headers, timeout });
         if (attempts > 0) {
           this.logger.log({
             local: `${origin}`,

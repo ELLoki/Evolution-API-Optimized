@@ -39,6 +39,8 @@ export class EventController {
   protected waMonitor: WAMonitoringService;
   private integrationStatus: boolean;
   private integrationName: string;
+  private readonly configCache = new Map<string, { data: wa.LocalEvent | null; expiresAt: number }>();
+  private static readonly CONFIG_CACHE_TTL_MS = 30_000;
 
   constructor(
     prismaRepository: PrismaRepository,
@@ -50,6 +52,17 @@ export class EventController {
     this.monitor = waMonitor;
     this.status = integrationStatus;
     this.name = integrationName;
+  }
+
+  public invalidateCache(instanceName?: string): void {
+    if (!this.configCache) {
+      return;
+    }
+    if (instanceName) {
+      this.configCache.delete(instanceName);
+    } else {
+      this.configCache.clear();
+    }
   }
 
   public set prisma(prisma: PrismaRepository) {
@@ -99,7 +112,7 @@ export class EventController {
       }
     }
 
-    return this.prisma[this.name].upsert({
+    const result = await this.prisma[this.name].upsert({
       where: {
         instanceId: this.monitor.waInstances[instanceName].instanceId,
       },
@@ -113,6 +126,9 @@ export class EventController {
         instanceId: this.monitor.waInstances[instanceName].instanceId,
       },
     });
+
+    this.invalidateCache(instanceName);
+    return result;
   }
 
   public async get(instanceName: string): Promise<wa.LocalEvent> {
@@ -124,17 +140,22 @@ export class EventController {
       return null;
     }
 
+    const now = Date.now();
+    const cached = this.configCache?.get(instanceName);
+    if (cached && cached.expiresAt > now) {
+      return cached.data;
+    }
+
     const data = await this.prisma[this.name].findUnique({
       where: {
         instanceId: this.monitor.waInstances[instanceName].instanceId,
       },
     });
 
-    if (!data) {
-      return null;
-    }
+    const resolved = data || null;
+    this.configCache?.set(instanceName, { data: resolved, expiresAt: now + EventController.CONFIG_CACHE_TTL_MS });
 
-    return data;
+    return resolved;
   }
 
   public static readonly events = [

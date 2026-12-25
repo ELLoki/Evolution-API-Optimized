@@ -1,8 +1,17 @@
 import dayjs from 'dayjs';
 import fs from 'fs';
+import path from 'path';
 
 import { configService, Log } from './env.config';
-const packageJson = JSON.parse(fs.readFileSync('./package.json', 'utf8'));
+import { ROOT_DIR } from './path.config';
+
+let packageVersion = 'unknown';
+try {
+  const packageJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  packageVersion = packageJson.version || 'unknown';
+} catch {
+  packageVersion = process.env.npm_package_version || 'unknown';
+}
 
 const formatDateLog = (timestamp: number) =>
   dayjs(timestamp)
@@ -59,6 +68,8 @@ enum Background {
 export class Logger {
   private readonly configService = configService;
   private context: string;
+  private cachedLevelRef: unknown = null;
+  private cachedLevels: Set<Type> = new Set();
 
   constructor(context = 'Logger') {
     this.context = context;
@@ -74,53 +85,60 @@ export class Logger {
     this.instance = value;
   }
 
-  private console(value: any, type: Type) {
-    const types: Type[] = [];
+  private isLevelEnabled(type: Type): boolean {
+    const logConfig = this.configService.get<Log>('LOG');
+    if (this.cachedLevelRef !== logConfig.LEVEL) {
+      this.cachedLevelRef = logConfig.LEVEL;
+      this.cachedLevels = new Set(logConfig.LEVEL.map((level) => Type[level]));
+    }
+    return this.cachedLevels.has(type);
+  }
 
-    this.configService.get<Log>('LOG').LEVEL.forEach((level) => types.push(Type[level]));
+  private console(value: any, type: Type) {
+    if (!this.isLevelEnabled(type)) {
+      return;
+    }
 
     const typeValue = typeof value;
-    if (types.includes(type)) {
-      if (configService.get<Log>('LOG').COLOR) {
-        console.log(
-          /*Command.UNDERSCORE +*/ Command.BRIGHT + Level[type],
-          '[Evolution API]',
-          Command.BRIGHT + Color[type],
-          this.instance ? `[${this.instance}]` : '',
-          Command.BRIGHT + Color[type],
-          `v${packageJson.version}`,
-          Command.BRIGHT + Color[type],
-          process.pid.toString(),
-          Command.RESET,
-          Command.BRIGHT + Color[type],
-          '-',
-          Command.BRIGHT + Color.VERBOSE,
-          `${formatDateLog(Date.now())}  `,
-          Command.RESET,
-          Color[type] + Background[type] + Command.BRIGHT,
-          `${type} ` + Command.RESET,
-          Color.WARN + Command.BRIGHT,
-          `[${this.context}]` + Command.RESET,
-          Color[type] + Command.BRIGHT,
-          `[${typeValue}]` + Command.RESET,
-          Color[type],
-          typeValue !== 'object' ? value : '',
-          Command.RESET,
-        );
-        typeValue === 'object' ? console.log(/*Level.DARK,*/ value, '\n') : '';
-      } else {
-        console.log(
-          '[Evolution API]',
-          this.instance ? `[${this.instance}]` : '',
-          process.pid.toString(),
-          '-',
-          `${formatDateLog(Date.now())}  `,
-          `${type} `,
-          `[${this.context}]`,
-          `[${typeValue}]`,
-          value,
-        );
-      }
+    if (this.configService.get<Log>('LOG').COLOR) {
+      console.log(
+        /*Command.UNDERSCORE +*/ Command.BRIGHT + Level[type],
+        '[Evolution API]',
+        Command.BRIGHT + Color[type],
+        this.instance ? `[${this.instance}]` : '',
+        Command.BRIGHT + Color[type],
+        `v${packageVersion}`,
+        Command.BRIGHT + Color[type],
+        process.pid.toString(),
+        Command.RESET,
+        Command.BRIGHT + Color[type],
+        '-',
+        Command.BRIGHT + Color.VERBOSE,
+        `${formatDateLog(Date.now())}  `,
+        Command.RESET,
+        Color[type] + Background[type] + Command.BRIGHT,
+        `${type} ` + Command.RESET,
+        Color.WARN + Command.BRIGHT,
+        `[${this.context}]` + Command.RESET,
+        Color[type] + Command.BRIGHT,
+        `[${typeValue}]` + Command.RESET,
+        Color[type],
+        typeValue !== 'object' ? value : '',
+        Command.RESET,
+      );
+      typeValue === 'object' ? console.log(/*Level.DARK,*/ value, '\n') : '';
+    } else {
+      console.log(
+        '[Evolution API]',
+        this.instance ? `[${this.instance}]` : '',
+        process.pid.toString(),
+        '-',
+        `${formatDateLog(Date.now())}  `,
+        `${type} `,
+        `[${this.context}]`,
+        `[${typeValue}]`,
+        value,
+      );
     }
   }
 

@@ -1,6 +1,17 @@
 .git
+.github
+.vscode
+.cursor
+.husky
 *Dockerfile*
 *docker-compose*
 .env
+*.log
+*.md
+test
+coverage
 node_modules
 dist
+instances
+store
+tmp

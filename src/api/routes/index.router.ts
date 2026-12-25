@@ -7,6 +7,7 @@ import { EventRouter } from '@api/integrations/event/event.router';
 import { StorageRouter } from '@api/integrations/storage/storage.router';
 import { waMonitor } from '@api/server.module';
 import { configService, Database, Facebook } from '@config/env.config';
+import { ROOT_DIR } from '@config/path.config';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
 import { NextFunction, Request, Response, Router } from 'express';
 import fs from 'fs';
@@ -42,7 +43,13 @@ const guards = [instanceExistsGuard, instanceLoggedGuard, authGuard['apikey']];
 
 const telemetry = new Telemetry();
 
-const packageJson = JSON.parse(fs.readFileSync('./package.json', 'utf8'));
+let packageVersion = 'unknown';
+try {
+  const packageJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  packageVersion = packageJson.version || 'unknown';
+} catch {
+  packageVersion = process.env.npm_package_version || 'unknown';
+}
 
 // Middleware for metrics IP whitelist
 const metricsIPWhitelist = (req: Request, res: Response, next: NextFunction) => {
@@ -55,7 +62,7 @@ const metricsIPWhitelist = (req: Request, res: Response, next: NextFunction) => 
     req.headers['x-forwarded-for'],
   ].filter((ip) => ip !== undefined);
 
-  if (allowedIPs.filter((ip) => clientIPs.includes(ip)) === 0) {
+  if (allowedIPs.filter((ip) => clientIPs.includes(ip)).length === 0) {
     return res.status(403).send('Forbidden: IP not allowed');
   }
 
@@ -122,7 +129,7 @@ if (metricsConfig.ENABLED) {
     lines.push('# HELP evolution_environment_info Environment information');
     lines.push('# TYPE evolution_environment_info gauge');
     lines.push(
-      `evolution_environment_info{version="${escapeLabel(packageJson.version)}",clientName="${escapeLabel(
+      `evolution_environment_info{version="${escapeLabel(packageVersion)}",clientName="${escapeLabel(
         clientName,
       )}",serverUrl="${escapeLabel(serverUrl)}"} 1`,
     );
@@ -184,26 +191,35 @@ router.get('/assets/*splat', (req, res) => {
     return res.status(403).send('Forbidden');
   }
 
-  if (fs.existsSync(resolvedPath)) {
-    res.set('Content-Type', mimeTypes.lookup(resolvedPath) || 'text/css');
-    res.send(fs.readFileSync(resolvedPath));
-  } else {
-    res.status(404).send('File not found');
-  }
+  const contentType = mimeTypes.lookup(resolvedPath) || 'text/css';
+  res.set('Content-Type', contentType);
+  res.sendFile(resolvedPath, { maxAge: '1d' }, (err) => {
+    if (err && !res.headersSent) {
+      res.status(404).send('File not found');
+    }
+  });
 });
 
 router
   .use((req, res, next) => telemetry.collectTelemetry(req, res, next))
 
   .get('/', async (req, res) => {
+    let whatsappWebVersion: string | undefined;
+    if (!configService.get<boolean>('LOW_RESOURCE_MODE')) {
+      try {
+        whatsappWebVersion = (await fetchLatestWaWebVersion({})).version.join('.');
+      } catch {
+        whatsappWebVersion = undefined;
+      }
+    }
     res.status(HttpStatus.OK).json({
       status: HttpStatus.OK,
       message: 'Welcome to the Evolution API, it is working!',
-      version: packageJson.version,
+      version: packageVersion,
       clientName: databaseConfig.CONNECTION.CLIENT_NAME,
       manager: !serverConfig.DISABLE_MANAGER ? `${req.protocol}://${req.get('host')}/manager` : undefined,
       documentation: `https://doc.evolution-api.com`,
-      whatsappWebVersion: (await fetchLatestWaWebVersion({})).version.join('.'),
+      whatsappWebVersion,
     });
   })
   .post('/verify-creds', authGuard['apikey'], async (req, res) => {
